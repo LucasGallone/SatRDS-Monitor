@@ -7,6 +7,10 @@ import csv
 import queue
 import re
 import shutil
+import socket
+import struct
+import ipaddress
+import time
 from datetime import datetime
 from collections import deque
 
@@ -1689,8 +1693,11 @@ HTML_TEMPLATE = """
                         <select id="cfg-s-stream-type" onchange="toggleWebSourceUI()">
                             <option value="minisatip">Minisatip</option>
                             <option value="openwebif">OpenWebif</option>
+                            <option value="udp">MPEG-TS (UDP)</option>
                         </select>
                         <label>OpenWebif Ref:</label><input type="text" id="cfg-s-owref" placeholder="1:0:2:...:0:0:0:" oninput="autoExtractWebRef()">
+                        <label>UDP Address:</label><input type="text" id="cfg-s-udphost" placeholder="127.0.0.1">
+                        <label>UDP Port:</label><input type="text" id="cfg-s-udpport" placeholder="1234">
                         <label>Source:</label><input type="number" id="cfg-s-src" min="1" max="256">
                         <label>Frequency:</label><input type="text" id="cfg-s-freq">
                         <label>Polarization:</label>
@@ -1804,23 +1811,21 @@ HTML_TEMPLATE = """
         }
 
         function toggleWebSourceUI() {
-            var isOW = document.getElementById('cfg-s-stream-type').value === 'openwebif';
-            var owFields = ['cfg-s-owref'];
-            var miniFields = ['cfg-s-src', 'cfg-s-freq', 'cfg-s-pol', 'cfg-s-sr', 'cfg-s-msys', 'cfg-s-mtype', 'cfg-s-fec', 'cfg-s-urlpids'];
-            
-            owFields.forEach(function(id) {
-                var el = document.getElementById(id);
-                if (el) { 
-                    el.style.display = isOW ? '' : 'none'; 
-                    if (el.previousElementSibling) el.previousElementSibling.style.display = isOW ? '' : 'none'; 
-                }
-            });
-            miniFields.forEach(function(id) {
-                var el = document.getElementById(id);
-                if (el) { 
-                    el.style.display = isOW ? 'none' : ''; 
-                    if (el.previousElementSibling) el.previousElementSibling.style.display = isOW ? 'none' : ''; 
-                }
+            var streamType = document.getElementById('cfg-s-stream-type').value;
+            var groups = [
+                { show: streamType === 'openwebif', ids: ['cfg-s-owref'] },
+                { show: streamType === 'udp', ids: ['cfg-s-udphost', 'cfg-s-udpport'] },
+                { show: streamType !== 'openwebif' && streamType !== 'udp', ids: ['cfg-s-src', 'cfg-s-freq', 'cfg-s-pol', 'cfg-s-sr', 'cfg-s-msys', 'cfg-s-mtype', 'cfg-s-fec', 'cfg-s-urlpids'] }
+            ];
+
+            groups.forEach(function(g) {
+                g.ids.forEach(function(id) {
+                    var el = document.getElementById(id);
+                    if (el) {
+                        el.style.display = g.show ? '' : 'none';
+                        if (el.previousElementSibling) el.previousElementSibling.style.display = g.show ? '' : 'none';
+                    }
+                });
             });
         }
 
@@ -2313,6 +2318,8 @@ HTML_TEMPLATE = """
             setVal('cfg-s-name', s.name || '');
             setVal('cfg-s-stream-type', s.stream_type || 'minisatip');
             setVal('cfg-s-owref', s.ow_ref || '');
+            setVal('cfg-s-udphost', s.udp_host || '127.0.0.1');
+            setVal('cfg-s-udpport', s.udp_port || '1234');
             setVal('cfg-s-src', s.src || 1);
             setVal('cfg-s-freq', s.freq || '');
             setVal('cfg-s-pol', s.pol || 'h');
@@ -2405,6 +2412,8 @@ HTML_TEMPLATE = """
                 name: name,
                 stream_type: document.getElementById('cfg-s-stream-type').value,
                 ow_ref: document.getElementById('cfg-s-owref').value.trim(),
+                udp_host: document.getElementById('cfg-s-udphost').value.trim() || '127.0.0.1',
+                udp_port: document.getElementById('cfg-s-udpport').value.trim() || '1234',
                 src: parseInt(document.getElementById('cfg-s-src').value) || 1,
                 freq: document.getElementById('cfg-s-freq').value,
                 pol: document.getElementById('cfg-s-pol').value,
@@ -3039,13 +3048,16 @@ class DecoderThread(QThread):
     error_signal = pyqtSignal(str)
     status_signal = pyqtSignal(str)
 
-    def __init__(self, url, pids, uecp_source="pid", station_name="", stream_timeout=10):
+    def __init__(self, url, pids, uecp_source="pid", station_name="", stream_timeout=10, udp_endpoint=None):
         super().__init__()
         self.url = url
-        self.target_pids = pids 
+        self.target_pids = pids
         self.uecp_source = uecp_source
         self.station_name = station_name
         self.stream_timeout = stream_timeout
+        # (host, port) tuple: when set, the MPEG-TS is received via UDP instead of HTTP
+        self.udp_endpoint = udp_endpoint
+        self.udp_sock = None
         self.running = True
         self.response = None
         self.uecp_tmps = {}
@@ -3058,7 +3070,8 @@ class DecoderThread(QThread):
             self.aac_cb = UECP_CALLBACK(self.on_aac_uecp_data)
             self.aac_handle = aac_lib.aac_decoder_init(self.aac_cb)
 
-    def stop(self):
+    def close_source(self):
+        """ Closes the network source (HTTP response or UDP socket) to unblock the reading loop """
         self.running = False
         if self.response:
             try:
@@ -3067,6 +3080,14 @@ class DecoderThread(QThread):
                 self.response.close()
             except Exception:
                 pass
+        if self.udp_sock:
+            try:
+                self.udp_sock.close()
+            except Exception:
+                pass
+
+    def stop(self):
+        self.close_source()
         self.wait(500)
         
         if self.aac_handle and aac_lib:
@@ -3075,6 +3096,9 @@ class DecoderThread(QThread):
             self.aac_handle = None
 
     def run(self):
+        if self.udp_endpoint:
+            self.run_udp()
+            return
         self.status_signal.emit("Connecting (waiting for tuner lock)...")
         try:
             with requests.get(self.url, stream=True, timeout=self.stream_timeout) as r:
@@ -3113,6 +3137,135 @@ class DecoderThread(QThread):
             self.status_signal.emit("Disconnected.")
         finally:
             self.response = None
+        self.status_signal.emit("Stopped.")
+
+    def run_udp(self):
+        """ Receives a raw (or RTP-encapsulated) MPEG-TS stream via UDP, unicast or multicast """
+        host, port = self.udp_endpoint
+        host = (host or "").strip() or "0.0.0.0"
+        endpoint_txt = f"udp://{host}:{port}"
+        pid_txt = ', '.join(map(str, self.target_pids))
+
+        try:
+            is_multicast = ipaddress.ip_address(host).is_multicast
+        except ValueError:
+            is_multicast = False
+
+        sock = None
+        try:
+            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
+            if is_multicast:
+                # Allows several applications to listen to the same multicast group
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            try:
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 8 * 1024 * 1024)
+            except OSError:
+                pass
+            # Windows cannot bind directly to a multicast address: bind to all interfaces and join the group
+            sock.bind(("" if is_multicast else host, int(port)))
+            if is_multicast:
+                mreq = struct.pack("4s4s", socket.inet_aton(host), socket.inet_aton("0.0.0.0"))
+                sock.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP, mreq)
+            sock.settimeout(0.5)
+        except OSError as e:
+            if sock:
+                sock.close()
+            if self.running:
+                self.error_signal.emit(
+                    f"Could not listen on {endpoint_txt}.\n"
+                    f"Please check the address/port, and that no other application (e.g. VLC) is already using this port.\n\nDetails:\n{e}")
+            self.status_signal.emit("Stopped.")
+            return
+
+        self.udp_sock = sock
+        self.status_signal.emit(f"Listening on {endpoint_txt} (waiting for data)...")
+
+        target_pids = set(self.target_pids)
+        seen_pids = set()
+        target_hits = 0
+        first_data_time = None
+        last_data_time = time.monotonic()
+        pid_warning_sent = False
+        ts_buffer = bytearray()
+
+        try:
+            while self.running:
+                try:
+                    data = sock.recv(65536)
+                except socket.timeout:
+                    data = b''
+
+                now = time.monotonic()
+                if not data:
+                    if now - last_data_time > self.stream_timeout:
+                        if self.running:
+                            if first_data_time is None:
+                                self.error_signal.emit(f"No data was received on {endpoint_txt}.\nPlease check that the tuner application is streaming to this address and port, then try again.")
+                            else:
+                                self.error_signal.emit(f"The UDP stream on {endpoint_txt} stopped sending data.\nPlease check the tuner application and try again.")
+                        break
+                    continue
+
+                last_data_time = now
+                if first_data_time is None:
+                    first_data_time = now
+                    self.status_signal.emit(f"Receiving MPEG-TS from {endpoint_txt}. Decoding PID(s): {pid_txt}...")
+
+                # RTP encapsulation (version 2): skips the fixed header, CSRC list and optional extension
+                if data[0] != 0x47 and len(data) >= 12 and (data[0] & 0xC0) == 0x80:
+                    offset = 12 + 4 * (data[0] & 0x0F)
+                    if data[0] & 0x10 and len(data) >= offset + 4:
+                        offset += 4 + 4 * int.from_bytes(data[offset + 2:offset + 4], "big")
+                    data = data[offset:]
+
+                if not ts_buffer and data[:1] == b'\x47' and len(data) % 188 == 0:
+                    # Fast path: datagram carries whole, aligned TS packets
+                    packets = (data[i:i + 188] for i in range(0, len(data), 188))
+                else:
+                    # Fallback: resynchronization on the 0x47 sync byte across datagrams
+                    ts_buffer.extend(data)
+                    packets = []
+                    while len(ts_buffer) >= 188:
+                        if ts_buffer[0] != 0x47:
+                            sync_idx = ts_buffer.find(b'\x47')
+                            if sync_idx == -1:
+                                ts_buffer.clear()
+                                break
+                            del ts_buffer[:sync_idx]
+                            if len(ts_buffer) < 188:
+                                break
+                        packets.append(bytes(ts_buffer[:188]))
+                        del ts_buffer[:188]
+
+                for pkt in packets:
+                    if pkt[0] != 0x47:
+                        continue
+                    pktpid = ((pkt[1] & 0x1f) << 8) | pkt[2]
+                    if pktpid in target_pids:
+                        target_hits += 1
+                        self.process_ts_packet(pkt)
+                    elif not pid_warning_sent:
+                        seen_pids.add(pktpid)
+
+                # Helps with manual PID configuration: warns if the requested PID(s) never appear in the stream
+                if not pid_warning_sent and target_hits == 0 and now - first_data_time > 10:
+                    pid_warning_sent = True
+                    found = sorted(p for p in seen_pids if p != 0x1FFF)
+                    found_txt = ', '.join(map(str, found[:30])) + (' ...' if len(found) > 30 else '')
+                    self.status_signal.emit(f"Receiving MPEG-TS from {endpoint_txt}, but PID(s) {pid_txt} not found. PIDs present: {found_txt}")
+                elif not pid_warning_sent and target_hits > 0:
+                    pid_warning_sent = True
+                    seen_pids.clear()
+
+        except OSError as e:
+            if self.running:
+                self.error_signal.emit(f"A UDP reception error occurred on {endpoint_txt}.\n\nDetails:\n{e}")
+        finally:
+            self.udp_sock = None
+            try:
+                sock.close()
+            except Exception:
+                pass
         self.status_signal.emit("Stopped.")
 
     def process_ts_packet(self, pkt):
@@ -3225,18 +3378,7 @@ class DecoderThread(QThread):
                         msg = pkt_rev[1:1+anc_len]
                         
                 if msg:
-                    if msg[0] == 0xFE:
-                        self.uecp_tmps[pktpid] = bytearray()
-                        if msg[-1] == 0xFF:
-                            self.parse_uecp(msg, pktpid)
-                        else:
-                            self.uecp_tmps[pktpid] = msg
-                    else:
-                        if self.uecp_tmps[pktpid]:
-                            self.uecp_tmps[pktpid] = self.uecp_tmps[pktpid] + msg
-                            if self.uecp_tmps[pktpid][-1] == 0xFF:
-                                self.parse_uecp(self.uecp_tmps[pktpid], pktpid)
-                                self.uecp_tmps[pktpid] = bytearray()
+                    self.feed_uecp_bytes(pktpid, msg)
         elif self.uecp_source == "aac":
             self.current_msg_pid = pktpid
             es_buf = self.es_buffers[pktpid]
@@ -3245,6 +3387,24 @@ class DecoderThread(QThread):
                 with _aac_feed_lock:
                     aac_lib.aac_decoder_feed(self.aac_handle, buffer, len(es_buf))
                 es_buf.clear()
+
+    def feed_uecp_bytes(self, pktpid, data):
+        """ Reassembles UECP frames (FE ... FF) from a byte stream.
+        Ancillary chunks may split a frame or hold the end of one frame and the start of the next,
+        so frames are delimited byte by byte (FE/FF never appear inside a frame thanks to UECP byte-stuffing). """
+        buf = self.uecp_tmps.get(pktpid) or bytearray()
+        for b in data:
+            if b == 0xFE:
+                buf = bytearray(b'\xFE')
+            elif buf:
+                buf.append(b)
+                if b == 0xFF:
+                    self.parse_uecp(buf, pktpid)
+                    buf = bytearray()
+                elif len(buf) > 1024:
+                    # No end marker within the maximum possible frame size: data lost, resynchronize
+                    buf = bytearray()
+        self.uecp_tmps[pktpid] = buf
 
     def on_aac_uecp_data(self, data_ptr, length):
         # Callback invoked natively by the C++ DLL each time a frame is extracted via DSE
@@ -4215,8 +4375,15 @@ class MainWindow(QMainWindow):
         self.f_stream_type = QComboBox()
         self.f_stream_type.addItem("Minisatip", "minisatip")
         self.f_stream_type.addItem("OpenWebif", "openwebif")
+        self.f_stream_type.addItem("MPEG-TS (UDP)", "udp")
         self.f_stream_type.currentIndexChanged.connect(self.toggle_source_ui)
-        
+
+        self.f_udp_host = QLineEdit("127.0.0.1")
+        self.f_udp_host.setPlaceholderText("127.0.0.1, 0.0.0.0 or multicast group")
+        self.f_udp_host.setToolTip("Address to listen on.\n127.0.0.1: local tuner application\n0.0.0.0: all network interfaces\n224.x.x.x - 239.x.x.x: multicast group to join")
+        self.f_udp_port = QLineEdit("1234")
+        self.f_udp_port.setPlaceholderText("e.g. 1234")
+
         self.f_owref = QLineEdit()
         self.f_owref.setPlaceholderText("e.g. 1:0:2:...")
         self.f_owref.textChanged.connect(self.on_owref_text_changed)
@@ -4270,6 +4437,8 @@ class MainWindow(QMainWindow):
         form_layout.addRow("Stream Type:", self.f_stream_type)
         form_layout.addRow("OpenWebif Ref:", self.f_owref)
         form_layout.addRow("", self.btn_ow_bouquet)
+        form_layout.addRow("UDP Address:", self.f_udp_host)
+        form_layout.addRow("UDP Port:", self.f_udp_port)
         form_layout.addRow("Source (Tuner):", self.f_src)
         form_layout.addRow("Frequency:", self.f_freq)
         form_layout.addRow("Polarization:", self.f_pol)
@@ -4664,7 +4833,10 @@ class MainWindow(QMainWindow):
             self.log_table.setColumnHidden(i, not chk.isChecked())
 
     def toggle_source_ui(self):
-        is_ow = self.f_stream_type.currentData() == "openwebif"
+        stream_type = self.f_stream_type.currentData()
+        is_ow = stream_type == "openwebif"
+        is_udp = stream_type == "udp"
+        is_mini = not is_ow and not is_udp
         is_bouquet = is_ow and hasattr(self, 'current_ow_streams') and len(self.current_ow_streams) >= 2
         
         def set_row_visible(field, visible):
@@ -4675,17 +4847,19 @@ class MainWindow(QMainWindow):
 
         set_row_visible(self.f_owref, is_ow)
         set_row_visible(self.btn_ow_bouquet, is_ow)
-        set_row_visible(self.f_src, not is_ow)
-        set_row_visible(self.f_freq, not is_ow)
-        set_row_visible(self.f_pol, not is_ow)
-        set_row_visible(self.f_sr, not is_ow)
-        set_row_visible(self.f_msys, not is_ow)
-        set_row_visible(self.btn_url_pids, not is_ow)
-        
-        self.f_mtype_en.setVisible(not is_ow)
-        self.f_mtype.setVisible(not is_ow)
-        self.f_fec_en.setVisible(not is_ow)
-        self.f_fec.setVisible(not is_ow)
+        set_row_visible(self.f_udp_host, is_udp)
+        set_row_visible(self.f_udp_port, is_udp)
+        set_row_visible(self.f_src, is_mini)
+        set_row_visible(self.f_freq, is_mini)
+        set_row_visible(self.f_pol, is_mini)
+        set_row_visible(self.f_sr, is_mini)
+        set_row_visible(self.f_msys, is_mini)
+        set_row_visible(self.btn_url_pids, is_mini)
+
+        self.f_mtype_en.setVisible(is_mini)
+        self.f_mtype.setVisible(is_mini)
+        self.f_fec_en.setVisible(is_mini)
+        self.f_fec.setVisible(is_mini)
 
         # Greys out individual fields if a group of 2 or more stations is configured
         self.f_owref.setEnabled(not is_bouquet)
@@ -5315,6 +5489,22 @@ class MainWindow(QMainWindow):
                 )
         return None
 
+    def get_service_udp(self, name):
+        for s in self.services:
+            if s["name"] == name:
+                return (str(s.get("udp_host", "127.0.0.1")).strip(), str(s.get("udp_port", "1234")).strip())
+        return None
+
+    def get_service_match_key(self, name, stream_type=None):
+        """ Value that must be identical for several services to be decoded from the same stream """
+        if stream_type is None:
+            stream_type = self.get_service_stream_type(name)
+        if stream_type == "openwebif":
+            return self.get_service_owref(name)
+        if stream_type == "udp":
+            return self.get_service_udp(name)
+        return self.get_service_tp(name)
+
     def eventFilter(self, source, event):
         # Blocks clicks in the empty space of the list to prevent accidental deselection, and captures drag-and-drop operations
         if hasattr(self, 'service_list') and source == self.service_list.viewport():
@@ -5381,12 +5571,7 @@ class MainWindow(QMainWindow):
         # If the user makes a multiple selection, the transponder compatibility is checked
         first_svc_name = selected_items[0].text().replace("→ ", "")
         first_stream_type = self.get_service_stream_type(first_svc_name)
-        is_ow = first_stream_type == "openwebif"
-        
-        if is_ow:
-            first_match = self.get_service_owref(first_svc_name)
-        else:
-            first_match = self.get_service_tp(first_svc_name)
+        first_match = self.get_service_match_key(first_svc_name, first_stream_type)
 
         if len(selected_items) > 1:
             for item in selected_items[1:]:
@@ -5399,7 +5584,7 @@ class MainWindow(QMainWindow):
                     self.service_list.blockSignals(False)
                     continue
                     
-                match_val = self.get_service_owref(item_name) if is_ow else self.get_service_tp(item_name)
+                match_val = self.get_service_match_key(item_name, item_type)
                 if match_val != first_match:
                     # Incompatibility case: the incompatible item is automatically deselected
                     self.service_list.blockSignals(True)
@@ -5411,12 +5596,7 @@ class MainWindow(QMainWindow):
         
         first_svc_name = valid_selected[0].text().replace("→ ", "")
         first_stream_type = self.get_service_stream_type(first_svc_name)
-        is_ow = first_stream_type == "openwebif"
-        
-        if is_ow:
-            first_match = self.get_service_owref(first_svc_name)
-        else:
-            first_match = self.get_service_tp(first_svc_name)
+        first_match = self.get_service_match_key(first_svc_name, first_stream_type)
 
         # Application of the arrow to the companion services of the same transponder
         self.service_list.blockSignals(True)
@@ -5424,8 +5604,8 @@ class MainWindow(QMainWindow):
             item = self.service_list.item(i)
             raw_name = item.text().replace("→ ", "")
             item_type = self.get_service_stream_type(raw_name)
-            match_val = self.get_service_owref(raw_name) if item_type == "openwebif" else self.get_service_tp(raw_name)
-            
+            match_val = self.get_service_match_key(raw_name, item_type)
+
             item.setBackground(QColor(Qt.transparent))
             if item_type == first_stream_type and match_val == first_match and match_val:
                 if raw_name != first_svc_name:
@@ -5480,7 +5660,10 @@ class MainWindow(QMainWindow):
                 if idx >= 0: self.f_fec.setCurrentIndex(idx)
                 
                 self.current_url_pids = s.get("url_pids", "all")
-                
+
+                self.f_udp_host.setText(str(s.get("udp_host", "127.0.0.1")))
+                self.f_udp_port.setText(str(s.get("udp_port", "1234")))
+
                 ow_streams = s.get("ow_streams", [])
                 self.current_ow_streams = [dict(st) for st in ow_streams]
                 if not self.current_ow_streams:
@@ -5523,7 +5706,13 @@ class MainWindow(QMainWindow):
         if not name:
             QMessageBox.warning(self, "Error", "Service name cannot be empty.\nPlease check your configuration.")
             return None
-            
+
+        udp_host = self.f_udp_host.text().strip() or "127.0.0.1"
+        udp_port = self.f_udp_port.text().strip()
+        if self.f_stream_type.currentData() == "udp" and not (udp_port.isdigit() and 1 <= int(udp_port) <= 65535):
+            QMessageBox.warning(self, "Error", "UDP Port must be a number between 1 and 65535.\nPlease check your configuration.")
+            return None
+
         if not hasattr(self, 'current_ow_streams') or not self.current_ow_streams:
             self.current_ow_streams = [{}]
         if not self.current_ow_streams[0].get("name"):
@@ -5536,7 +5725,9 @@ class MainWindow(QMainWindow):
             "name": name, 
             "stream_type": self.f_stream_type.currentData(),
             "ow_ref": self.f_owref.text().strip(),
-            "src": self.f_src.value(), 
+            "udp_host": udp_host,
+            "udp_port": udp_port,
+            "src": self.f_src.value(),
             "freq": self.f_freq.text(),
             "pol": self.f_pol.currentData(), 
             "sr": self.f_sr.text(), 
@@ -5558,6 +5749,8 @@ class MainWindow(QMainWindow):
         self.f_name.clear()
         self.f_stream_type.setCurrentIndex(0)
         self.f_owref.clear()
+        self.f_udp_host.setText("127.0.0.1")
+        self.f_udp_port.setText("1234")
         self.f_src.setValue(1)
         self.f_freq.clear()
         self.f_pol.setCurrentIndex(0)
@@ -5874,15 +6067,8 @@ class MainWindow(QMainWindow):
         
         # 1. Immediate closure of all network connections in parallel
         for t in threads_to_stop:
-            t.running = False
-            if getattr(t, 'response', None):
-                try:
-                    if hasattr(t.response, 'raw') and t.response.raw:
-                        t.response.raw.close()
-                    t.response.close()
-                except Exception:
-                    pass
-                    
+            t.close_source()
+
         # 2. Waiting for non-blocking release
         for t in threads_to_stop:
             if t != self.sender() and t.isRunning():
@@ -5948,15 +6134,8 @@ class MainWindow(QMainWindow):
             
             # 1. Immediate closure of all network connections in parallel
             for t in threads_to_stop:
-                t.running = False
-                if getattr(t, 'response', None):
-                    try:
-                        if hasattr(t.response, 'raw') and t.response.raw:
-                            t.response.raw.close()
-                        t.response.close()
-                    except Exception:
-                        pass
-            
+                t.close_source()
+
             # 2. Waiting for non-blocking release
             for t in threads_to_stop:
                 if t.isRunning():
@@ -6007,6 +6186,9 @@ class MainWindow(QMainWindow):
                         elif first_stream_type == "openwebif" and base_ow_ref != ow_ref:
                             QMessageBox.warning(self, "Error", "Multiple services decoding requires the exact same OpenWebif Reference.\nPlease check the selected services and try again.")
                             return
+                        elif first_stream_type == "udp" and self.get_service_udp(first_svc_name) != self.get_service_udp(svc_name):
+                            QMessageBox.warning(self, "Error", "Multiple services decoding requires the same UDP Address and Port.\nPlease check the selected services and try again.")
+                            return
                         raw_pid = str(s.get("pid", ""))
                         for p in raw_pid.split('/'):
                             p = p.strip()
@@ -6027,13 +6209,28 @@ class MainWindow(QMainWindow):
             self.update_active_books(service_names) 
 
             ip = self.data.get("server_ip", "")
-            if not ip:
+            if not ip and first_stream_type != "udp":
                 QMessageBox.warning(self, "Error", "Receiver IP is empty.\nPlease configure it in the Settings tab before starting a stream.")
                 self.btn_connect.setText("CONNECT TO STREAM")
                 self.btn_connect.setStyleSheet("background-color: #4CAF50; color: white; font-weight: bold; padding: 10px; outline: none;")
                 return
-            
-            if first_stream_type == "openwebif":
+
+            if first_stream_type == "udp":
+                s = next(s for s in self.services if s["name"] == first_svc_name)
+                udp_host, udp_port = self.get_service_udp(first_svc_name)
+                if not (udp_port.isdigit() and 1 <= int(udp_port) <= 65535):
+                    QMessageBox.warning(self, "Error", "The UDP Port of the selected service is invalid.\nPlease check your configuration and try again.")
+                    return
+                # The whole transport stream is received once: all PIDs of the selected services are decoded from it
+                t = DecoderThread(f"udp://{udp_host}:{udp_port}", pids, s.get("uecp_source", "pid"),
+                                  stream_timeout=10, udp_endpoint=(udp_host, int(udp_port)))
+                t.new_message.connect(self.display_message)
+                t.error_signal.connect(self.on_stream_error)
+                t.status_signal.connect(self.update_global_status)
+                t.finished.connect(self.on_stream_finished)
+                self.active_threads.append(t)
+                t.start()
+            elif first_stream_type == "openwebif":
                 ow_port = self.data.get("openwebif_port", "8001")
                 s = next(s for s in self.services if s["name"] == first_svc_name)
                 ow_streams = s.get("ow_streams", [])
